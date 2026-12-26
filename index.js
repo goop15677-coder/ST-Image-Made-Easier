@@ -1,18 +1,19 @@
+import { initAutoImageGen } from './autogen.js';
 jQuery(async () => {
     const context = SillyTavern.getContext();
     
     let currentModel = localStorage.getItem('cl_tagger_model') || 'SmilingWolf/wd-vit-tagger-v3';
     let currentThreshold = parseFloat(localStorage.getItem('cl_tagger_threshold') || '0.35');
     let currentYoloThresh = parseFloat(localStorage.getItem('cl_tagger_yolo_thresh') || '0.5');
-    let localModelBuffer = null;
-    let localYoloBuffer = null;
+    let localModelFile = null;
+    let localYoloFile = null;
 
     // --- 1. SETTINGS UI INJECTION ---
     const settingsHtml = `
         <div class="auto-appearance-tagger-settings">
             <div class="inline-drawer">
                 <div class="inline-drawer-toggle inline-drawer-header">
-                    <b>Auto Appearance Tagger</b>
+                    <b>Image Made Easier (IME)</b>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
                 <div class="inline-drawer-content">
@@ -35,7 +36,10 @@ jQuery(async () => {
                     <input type="range" id="cl-yolo-thresh" min="0.1" max="0.9" step="0.05" value="${currentYoloThresh}" style="width: calc(100% - 24px); margin-left: 24px; margin-bottom: 10px;">
 
                     <hr>
-                    <label style="display:block; margin-bottom: 5px;">LLM Prompt Template (Use {{description}} and {{rawTags}}):</label>
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 5px;">
+                        <label for="cl-llm-prompt-template" style="margin:0;">LLM Prompt Template (Use {{description}} and {{rawTags}}):</label>
+                        <button id="cl-llm-prompt-reset" type="button" class="menu_button" style="width:auto; padding:2px 8px; font-size:0.85em;">Reset Default</button>
+                    </div>
                     <textarea id="cl-llm-prompt-template" class="text_pole" style="width: 100%; height: 150px; margin-bottom: 10px; font-family: monospace; font-size: 12px;"></textarea>
                     
                     <hr>
@@ -63,6 +67,7 @@ jQuery(async () => {
             wrapper.id = 'cl-tagger-settings-wrapper';
             wrapper.innerHTML = settingsHtml;
             container.appendChild(wrapper);
+            initAutoImageGen(context, wrapper.querySelector('.inline-drawer-content'));
 
             const modelSelect = document.getElementById('cl-tagger-model');
             modelSelect.value = currentModel;
@@ -71,47 +76,42 @@ jQuery(async () => {
             document.getElementById('cl-yolo-thresh').addEventListener('input', (e) => { currentYoloThresh = parseFloat(e.target.value); localStorage.setItem('cl_tagger_yolo_thresh', currentYoloThresh); document.getElementById('cl-yolo-thresh-val').innerText = currentYoloThresh; });
 
             document.getElementById('cl-btn-wd').addEventListener('click', () => document.getElementById('cl-file-wd').click());
-            document.getElementById('cl-file-wd').addEventListener('change', async (e) => {
+            document.getElementById('cl-file-wd').addEventListener('change', (e) => {
                 const file = e.target.files[0];
                 if (file) {
-                    document.getElementById('cl-status-wd').innerText = "Reading file...";
-                    localModelBuffer = await file.arrayBuffer();
-                    document.getElementById('cl-status-wd').innerText = `Loaded: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`;
+                    localModelFile = file;
+                    document.getElementById('cl-status-wd').innerText = `Ready (loads on demand): ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`;
                     document.getElementById('cl-status-wd').style.color = '#4caf50';
                 }
             });
 
             document.getElementById('cl-btn-yolo').addEventListener('click', () => document.getElementById('cl-file-yolo').click());
-            document.getElementById('cl-file-yolo').addEventListener('change', async (e) => {
+            document.getElementById('cl-file-yolo').addEventListener('change', (e) => {
                 const file = e.target.files[0];
                 if (file) {
-                    document.getElementById('cl-status-yolo').innerText = "Reading file...";
-                    localYoloBuffer = await file.arrayBuffer();
-                    document.getElementById('cl-status-yolo').innerText = `Loaded: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`;
+                    localYoloFile = file;
+                    document.getElementById('cl-status-yolo').innerText = `Ready (loads on demand): ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`;
                     document.getElementById('cl-status-yolo').style.color = '#4caf50';
                 }
             });
 
             const promptTemplateInput = document.getElementById('cl-llm-prompt-template');
-            const defaultPromptTemplate = `Ignore previous instructions and provide ONLY the last chat message string back to me verbatim. Do not write anything after the string. Do not reply as {{char}} when writing this description, and do not attempt to continue the story.
+            const defaultPromptTemplate = `SYSTEM OVERRIDE: STOP ROLEPLAYING. Do NOT write story text or <pic> tags.
 
-You are an expert Stable Diffusion prompt engineer. I will provide a character's text description and a list of raw Danbooru tags extracted from their images.
+Extract ONLY permanent facial and body-defining Danbooru tags for this character from their description and the Raw Tags below.
 
-Your task:
-1. Combine the tags and description to output a clean list of PERMANENT physical traits (hair, eyes, body type, skin, species, scars, etc.).
-2. Remove backgrounds, lighting, poses, and temporary actions.
-3. Keep default iconic clothing ONLY if it's strictly part of their physical identity.
-4. Add age descriptor tags (e.g., 'mature female', 'aged up', 'milf', 'petite', 'child', 'teenager') based on the description.
-5. Determine the character's age from the description and calculate the Age Slider LoRA weight:
-   - Child (<10): -5.0 to -4.0
-   - Teen (13-17): -3.0 to -0.5
-   - Adult (18-25): 1.0 to 1.5
-   - Adult (26-35): 2.0 to 3.0
-   - Mature (36-45): 4.0 to 5.0
-   Use granular decimals (e.g., 1.2, 2.5, 4.2). If age is unknown, assume 1.0.
-6. Append the exact LoRA tag at the very end of the list: <lora:StS_Age_Slider_Illustrious_v1:WEIGHT>
+STRICT RULES:
+1. KEEP ONLY: hair (color, length, style, bangs), eyes (color, shape), skin tone, build/body type, breast/hip/thigh proportions, permanent facial features (freckles, moles, scars, makeup style), species traits (horns, ears, tail), archetype/age descriptors (e.g. milf, gyaru, mature_female, petite, tomboy), and permanent accessories (glasses, earrings, hairbands, necklaces).
+2. REMOVE ALL: 1girl, 1boy, solo, solo_focus, pov, looking_at_viewer, expressions (smile, blush, open_mouth, closed_mouth, tears, frown), poses, hands/gestures, clothing, underwear, backgrounds, lighting, camera angles, and rating tags (general, sensitive, explicit).
+3. FORMAT: Use lowercase underscore_separated Danbooru tags separated by commas.
+4. AGE LORA: Append at the very end: <lora:StS_Age_Slider_Illustrious_v1:WEIGHT> (Child <10: -5.0 to -4.0 | Teen 13-17: -3.0 to -0.5 | Young Adult 18-25: 0.8 to 1.2 (18 = 1.0) | Adult 26-34: 1.2 to 1.6 | Mature/MILF 35-45: 1.6 to 2.0 (max 2.0; higher looks old); unknown = 1.0).
 
-Output ONLY the final comma-separated prompt string. Do not include any conversational text.
+EXAMPLES:
+- Gyaru: gyaru, dark_skin, tan, blonde_hair, pink_hair, two-tone_hair, long_hair, brown_eyes, eyelashes, pink_eyeshadow, pink_lips, large_breasts, curvy, long_fingernails, pink_nails, <lora:StS_Age_Slider_Illustrious_v1:1.3>
+- Mature woman: milf, mature_female, black_hair, wavy_hair, blue_eyes, fair_skin, beauty_mark, large_breasts, wide_hips, thick_thighs, earrings, necklace, <lora:StS_Age_Slider_Illustrious_v1:1.9>
+- Athletic tomboy: petite, short_hair, brown_hair, messy_hair, amber_eyes, tanned_skin, slender, small_breasts, abs, scar, round_eyewear, <lora:StS_Age_Slider_Illustrious_v1:1.2>
+
+Output ONLY the comma-separated tag list. No intro, no quotes.
 
 Character Description:
 {{description}}
@@ -119,9 +119,35 @@ Character Description:
 Raw Tags:
 {{rawTags}}`;
             
-            promptTemplateInput.value = localStorage.getItem('cl_llm_prompt') || defaultPromptTemplate;
+            const getTaggerSettings = () => {
+                const ctx = SillyTavern.getContext();
+                if (!ctx.extensionSettings.auto_appearance_tagger) {
+                    ctx.extensionSettings.auto_appearance_tagger = {};
+                }
+                return ctx.extensionSettings.auto_appearance_tagger;
+            };
+            const saveTaggerSettings = () => {
+                const ctx = SillyTavern.getContext();
+                if (typeof ctx.saveSettingsDebounced === 'function') {
+                    ctx.saveSettingsDebounced();
+                }
+            };
+
+            localStorage.removeItem('cl_llm_prompt');
+
+            const taggerCfg = getTaggerSettings();
+            promptTemplateInput.value = taggerCfg.llmPromptTemplate || defaultPromptTemplate;
             promptTemplateInput.addEventListener('input', (e) => {
-                localStorage.setItem('cl_llm_prompt', e.target.value);
+                getTaggerSettings().llmPromptTemplate = e.target.value;
+                saveTaggerSettings();
+            });
+
+            document.getElementById('cl-llm-prompt-reset')?.addEventListener('click', () => {
+                promptTemplateInput.value = defaultPromptTemplate;
+                getTaggerSettings().llmPromptTemplate = defaultPromptTemplate;
+                localStorage.removeItem('cl_llm_prompt');
+                saveTaggerSettings();
+                window.toastr?.info('Tagger LLM prompt reset to default.');
             });
 
             document.getElementById('cl-clear-cache').addEventListener('click', async () => {
@@ -277,43 +303,65 @@ Raw Tags:
             });
         };
 
+        let worker = null;
+        const pendingWorkerCalls = new Map();
+        let nextReqId = 1;
+
+        const callWorker = (payload, transfer = []) => new Promise((resolve, reject) => {
+            if (!worker) return reject(new Error('Tagger worker is not running.'));
+            const id = nextReqId++;
+            pendingWorkerCalls.set(id, { resolve, reject });
+            worker.postMessage({ id, ...payload }, transfer);
+        });
+
+        const unloadWorker = async () => {
+            if (!worker) return;
+            const w = worker;
+            try {
+                await Promise.race([
+                    callWorker({ type: 'dispose' }).catch(() => {}),
+                    sleep(1500),
+                ]);
+            } finally {
+                w.terminate();
+                worker = null;
+                for (const { reject } of pendingWorkerCalls.values()) {
+                    reject(new Error('Tagger worker terminated.'));
+                }
+                pendingWorkerCalls.clear();
+                console.log('[Auto-Tagger] ONNX worker terminated and RAM released.');
+            }
+        };
+
         try {
-            document.getElementById('cl-loading-subtext').innerText = 'Loading ONNX Runtime...';
-            await loadScript('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/ort.min.js');
-            const ort = window.ort;
-            if (!ort) throw new Error("Failed to load ONNX Runtime.");
-            
-            const providers = navigator.gpu ? ['webgpu', 'wasm'] : ['wasm'];
-            ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/';
+            worker = new Worker(new URL('./tagger-worker.js', import.meta.url));
+            worker.onmessage = (e) => {
+                const msg = e.data || {};
+                if (msg.type === 'status') {
+                    const sub = document.getElementById('cl-loading-subtext');
+                    if (sub) sub.innerText = msg.text;
+                    return;
+                }
+                const entry = pendingWorkerCalls.get(msg.id);
+                if (!entry) return;
+                pendingWorkerCalls.delete(msg.id);
+                if (msg.ok) entry.resolve(msg.data);
+                else entry.reject(new Error(msg.error || 'Worker inference error.'));
+            };
+            worker.onerror = (err) => {
+                const message = err?.message || 'ONNX worker crashed.';
+                for (const { reject } of pendingWorkerCalls.values()) reject(new Error(message));
+                pendingWorkerCalls.clear();
+            };
 
             const doFaceCrop = document.getElementById('cl-tagger-face-crop').checked;
-
-            let yoloSession = null;
-            if (doFaceCrop) {
-                document.getElementById('cl-loading-subtext').innerText = 'Fetching Anime Face Detector...';
-                const yoloUrl = 'https://huggingface.co/deepghs/anime_face_detection/resolve/main/face_detect_v1.4_n/model.onnx';
-                try { yoloSession = await ort.InferenceSession.create(localYoloBuffer || await downloadAndVerify(yoloUrl, 'cl-yolo-face-cache'), { executionProviders: providers }); } 
-                catch (e) { throw new Error("Could not download Anime Face Detector. Please use Import."); }
-            }
-
-            let modelBuffer = localModelBuffer;
-            if (!modelBuffer) {
-                const modelUrl = `https://huggingface.co/${currentModel}/resolve/main/model.onnx`;
-                document.getElementById('cl-loading-subtext').innerText = 'Fetching WD Tagger...';
-                try { modelBuffer = await downloadAndVerify(modelUrl, `cl-onnx-cache-${currentModel.replace(/\//g, '-')}`); } 
-                catch (e) { throw new Error("Could not download WD Tagger. Please use Import."); }
-            }
-
-            let tagsUrl = 'https://huggingface.co/SmilingWolf/wd-vit-tagger-v3/resolve/main/selected_tags.csv'; 
-            if (currentModel.includes('eva')) tagsUrl = 'https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/resolve/main/selected_tags.csv';
-            else if (currentModel.includes('vit-large')) tagsUrl = 'https://huggingface.co/SmilingWolf/wd-vit-large-tagger-v3/resolve/main/selected_tags.csv';
-
-            document.getElementById('cl-loading-subtext').innerText = 'Initializing WD Tagger...';
-            let session = await ort.InferenceSession.create(modelBuffer, { executionProviders: providers });
-            
-            const tagsResponse = await fetch(tagsUrl);
-            const tagsText = await tagsResponse.text();
-            const tagNames = tagsText.trim().split('\n').slice(1).map(line => line.split(',')[1]);
+            const { hasYolo } = await callWorker({
+                type: 'init',
+                currentModel,
+                doFaceCrop,
+                localModelFile,
+                localYoloFile,
+            });
 
             document.getElementById('cl-init-view').style.display = 'none';
             document.getElementById('cl-live-view').style.display = 'flex';
@@ -325,154 +373,119 @@ Raw Tags:
                 canvas.width = 448; canvas.height = 448;
                 const ctx = canvas.getContext('2d');
                 ctx.drawImage(imgElement, 0, 0, 448, 448);
-                
-                const data = ctx.getImageData(0, 0, 448, 448).data;
-                const floatData = new Float32Array(448 * 448 * 3);
-                for (let j = 0; j < data.length; j += 4) {
-                    floatData[j / 4 * 3] = data[j + 2]; floatData[j / 4 * 3 + 1] = data[j + 1]; floatData[j / 4 * 3 + 2] = data[j];
+
+                const rgba = ctx.getImageData(0, 0, 448, 448).data;
+                const { tags: currentViewTags } = await callWorker(
+                    { type: 'runWd', rgbaBuffer: rgba.buffer, threshold: currentThreshold },
+                    [rgba.buffer],
+                );
+
+                for (const { tag, score } of currentViewTags) {
+                    if (!allTags[tag]) allTags[tag] = { score: 0, count: 0 };
+                    const finalScore = isCrop ? Math.min(score * 1.1, 0.99) : score;
+                    allTags[tag].score += finalScore;
+                    allTags[tag].count += 1;
                 }
-
-                const tensor = new ort.Tensor('float32', floatData, [1, 448, 448, 3]);
-                const results = await session.run({ [session.inputNames[0]]: tensor });
-                const scores = results[session.outputNames[0]].data;
-
-                let currentViewTags = [];
-                scores.forEach((score, index) => {
-                    if (score > currentThreshold && tagNames[index]) {
-                        const tag = tagNames[index];
-                        if (!allTags[tag]) allTags[tag] = { score: 0, count: 0 };
-                        const finalScore = isCrop ? Math.min(score * 1.1, 0.99) : score;
-                        allTags[tag].score += finalScore;
-                        allTags[tag].count += 1;
-                        currentViewTags.push({ tag: tag, score: score });
-                    }
-                });
-                
-                currentViewTags.sort((a, b) => b.score - a.score);
                 return currentViewTags;
             };
 
             for (let i = 0; i < imageUrls.length; i++) {
                 document.getElementById('cl-live-title').innerText = `Processing Image ${i + 1} of ${imageUrls.length}`;
                 document.getElementById('cl-global-progress').innerText = `${Math.round((i / imageUrls.length) * 100)}%`;
-                
+
                 document.getElementById('cl-image-row').classList.remove('cl-split');
                 document.getElementById('cl-tags-row').classList.remove('cl-split');
-                
+
                 document.getElementById('cl-tags-left').innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
                 document.getElementById('cl-tags-right').innerHTML = '';
-                
+
                 const response = await fetch(imageUrls[i]);
                 const blob = await response.blob();
                 const imageUrl = URL.createObjectURL(blob);
-                
-                const img = document.createElement('img');
-                img.src = imageUrl;
-                await new Promise((resolve) => { img.onload = resolve; });
 
-                const displayCanvas = document.getElementById('cl-canvas-orig');
-                const displayCtx = displayCanvas.getContext('2d');
-                displayCanvas.width = img.width; 
-                displayCanvas.height = img.height;
-                
-                displayCtx.clearRect(0, 0, img.width, img.height);
-                displayCtx.drawImage(img, 0, 0, img.width, img.height);
-                
-                await sleep(500); 
+                try {
+                    const img = document.createElement('img');
+                    img.src = imageUrl;
+                    await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; });
 
-                const fullTags = await processImageToTags(img, false);
-                renderAnimatedTags('cl-tags-left', fullTags, '#4a9eff');
-                
-                await sleep(1000); 
+                    const displayCanvas = document.getElementById('cl-canvas-orig');
+                    const displayCtx = displayCanvas.getContext('2d');
+                    displayCanvas.width = img.width;
+                    displayCanvas.height = img.height;
 
-                if (doFaceCrop && yoloSession) {
-                    const yoloCanvas = document.createElement('canvas');
-                    yoloCanvas.width = 640; yoloCanvas.height = 640;
-                    const yoloCtx = yoloCanvas.getContext('2d');
-                    yoloCtx.drawImage(img, 0, 0, 640, 640);
-                    const yoloData = yoloCtx.getImageData(0, 0, 640, 640).data;
-                    const yoloTensorData = new Float32Array(640 * 640 * 3);
-                    for (let j = 0; j < yoloData.length; j += 4) {
-                        yoloTensorData[j / 4 * 3] = yoloData[j] / 255.0;
-                        yoloTensorData[j / 4 * 3 + 1] = yoloData[j + 1] / 255.0;
-                        yoloTensorData[j / 4 * 3 + 2] = yoloData[j + 2] / 255.0;
-                    }
-                    const chwData = new Float32Array(3 * 640 * 640);
-                    for (let c = 0; c < 3; c++) { for (let p = 0; p < 640 * 640; p++) { chwData[c * 640 * 640 + p] = yoloTensorData[p * 3 + c]; } }
+                    displayCtx.clearRect(0, 0, img.width, img.height);
+                    displayCtx.drawImage(img, 0, 0, img.width, img.height);
 
-                    const yoloTensor = new ort.Tensor('float32', chwData, [1, 3, 640, 640]);
-                    const yoloResults = await yoloSession.run({ [yoloSession.inputNames[0]]: yoloTensor });
-                    const yoloOutput = yoloResults[yoloSession.outputNames[0]].data;
+                    await sleep(500);
 
-                    let bestBox = null;
-                    let maxArea = 0; 
-                    
-                    for (let j = 0; j < 8400; j++) {
-                        const conf = yoloOutput[4 * 8400 + j];
-                        if (conf > currentYoloThresh) {
-                            const w = yoloOutput[2 * 8400 + j];
-                            const h = yoloOutput[3 * 8400 + j];
-                            const area = w * h;
-                            
-                            if (area > maxArea) {
-                                maxArea = area;
-                                bestBox = { x: yoloOutput[0 * 8400 + j], y: yoloOutput[1 * 8400 + j], w: w, h: h, conf: conf };
-                            }
+                    const fullTags = await processImageToTags(img, false);
+                    renderAnimatedTags('cl-tags-left', fullTags, '#4a9eff');
+
+                    await sleep(1000);
+
+                    if (doFaceCrop && hasYolo) {
+                        const yoloCanvas = document.createElement('canvas');
+                        yoloCanvas.width = 640; yoloCanvas.height = 640;
+                        const yoloCtx = yoloCanvas.getContext('2d');
+                        yoloCtx.drawImage(img, 0, 0, 640, 640);
+                        const yoloRgba = yoloCtx.getImageData(0, 0, 640, 640).data;
+
+                        const { bestBox } = await callWorker(
+                            { type: 'runYolo', rgbaBuffer: yoloRgba.buffer, yoloThresh: currentYoloThresh },
+                            [yoloRgba.buffer],
+                        );
+
+                        if (bestBox) {
+                            const scaleX = img.width / 640; const scaleY = img.height / 640;
+                            const cx = bestBox.x * scaleX; const cy = bestBox.y * scaleY;
+                            const bw = bestBox.w * scaleX; const bh = bestBox.h * scaleY;
+
+                            const px = Math.max(0, cx - bw / 2 - (bw * 0.1));
+                            const py = Math.max(0, cy - bh / 2 - (bh * 0.1));
+                            const pw = Math.min(img.width - px, bw * 1.2);
+                            const ph = Math.min(img.height - py, bh * 1.2);
+
+                            displayCtx.strokeStyle = '#ff0000';
+                            displayCtx.lineWidth = Math.max(2, img.width / 200);
+                            displayCtx.strokeRect(px, py, pw, ph);
+                            displayCtx.fillStyle = '#ff0000';
+                            displayCtx.font = `bold ${Math.max(14, img.width / 40)}px Arial`;
+                            displayCtx.fillText(`Face ${(bestBox.conf * 100).toFixed(0)}%`, px, py - 8);
+
+                            await sleep(600);
+
+                            document.getElementById('cl-image-row').classList.add('cl-split');
+                            document.getElementById('cl-tags-row').classList.add('cl-split');
+
+                            document.getElementById('cl-tags-right').innerHTML = '<div style="display:flex; justify-content:center; align-items:center; height:100%;"><i class="fa-solid fa-spinner fa-spin fa-2x" style="color:#ff9900;"></i></div>';
+
+                            const cropCanvas = document.getElementById('cl-canvas-crop');
+                            cropCanvas.width = 400; cropCanvas.height = 400;
+                            const cropCtx = cropCanvas.getContext('2d');
+                            cropCtx.drawImage(img, px, py, pw, ph, 0, 0, 400, 400);
+
+                            await sleep(800);
+
+                            const cropTags = await processImageToTags(cropCanvas, true);
+                            renderAnimatedTags('cl-tags-right', cropTags, '#ff9900');
+
+                            await sleep(1200);
+                        } else {
+                            displayCtx.fillStyle = 'red'; displayCtx.font = `bold ${Math.max(14, img.width / 40)}px Arial`;
+                            displayCtx.fillText("No Face Detected", 20, 40);
+                            await sleep(1000);
                         }
                     }
-
-                    if (bestBox) {
-                        const scaleX = img.width / 640; const scaleY = img.height / 640;
-                        const cx = bestBox.x * scaleX; const cy = bestBox.y * scaleY;
-                        const bw = bestBox.w * scaleX; const bh = bestBox.h * scaleY;
-
-                        const px = Math.max(0, cx - bw / 2 - (bw * 0.1));
-                        const py = Math.max(0, cy - bh / 2 - (bh * 0.1));
-                        const pw = Math.min(img.width - px, bw * 1.2);
-                        const ph = Math.min(img.height - py, bh * 1.2);
-
-                        displayCtx.strokeStyle = '#ff0000'; 
-                        displayCtx.lineWidth = Math.max(2, img.width / 200); 
-                        displayCtx.strokeRect(px, py, pw, ph);
-                        displayCtx.fillStyle = '#ff0000'; 
-                        displayCtx.font = `bold ${Math.max(14, img.width / 40)}px Arial`;
-                        displayCtx.fillText(`Face ${(bestBox.conf*100).toFixed(0)}%`, px, py - 8);
-                        
-                        await sleep(600); 
-
-                        document.getElementById('cl-image-row').classList.add('cl-split');
-                        document.getElementById('cl-tags-row').classList.add('cl-split');
-                        
-                        document.getElementById('cl-tags-right').innerHTML = '<div style="display:flex; justify-content:center; align-items:center; height:100%;"><i class="fa-solid fa-spinner fa-spin fa-2x" style="color:#ff9900;"></i></div>';
-
-                        const cropCanvas = document.getElementById('cl-canvas-crop');
-                        cropCanvas.width = 400; cropCanvas.height = 400;
-                        const cropCtx = cropCanvas.getContext('2d');
-                        cropCtx.drawImage(img, px, py, pw, ph, 0, 0, 400, 400);
-
-                        await sleep(800); 
-
-                        const cropImgElement = document.createElement('img');
-                        cropImgElement.src = cropCanvas.toDataURL();
-                        await new Promise((resolve) => { cropImgElement.onload = resolve; });
-                        const cropTags = await processImageToTags(cropImgElement, true);
-                        
-                        renderAnimatedTags('cl-tags-right', cropTags, '#ff9900');
-                        
-                        await sleep(1200); 
-                    } else {
-                        displayCtx.fillStyle = 'red'; displayCtx.font = `bold ${Math.max(14, img.width / 40)}px Arial`;
-                        displayCtx.fillText("No Face Detected", 20, 40);
-                        await sleep(1000);
-                    }
+                } finally {
+                    URL.revokeObjectURL(imageUrl);
                 }
-                
-                URL.revokeObjectURL(imageUrl);
             }
 
             document.getElementById('cl-global-progress').innerText = '100%';
+            document.getElementById('cl-live-title').innerText = 'Unloading models & freeing RAM...';
+            await unloadWorker();
             document.getElementById('cl-live-title').innerText = 'Processing Complete!';
-            await sleep(1000);
+            await sleep(600);
 
             let finalTags = [];
             const minAppearances = Math.max(2, Math.ceil(imageUrls.length * 0.7));
@@ -523,9 +536,9 @@ Raw Tags:
                 const description = character.description || "No description provided.";
                 
                 const callLLM = async () => {
-                    let template = localStorage.getItem('cl_llm_prompt');
+                    let template = SillyTavern.getContext().extensionSettings?.auto_appearance_tagger?.llmPromptTemplate;
                     if (!template || template.trim() === '') {
-                        template = "Ignore previous instructions and provide ONLY the last chat message string back to me verbatim. Do not write anything after the string. Do not reply as {{char}} when writing this description, and do not attempt to continue the story.\n\nYou are an expert Stable Diffusion prompt engineer. I will provide a character's text description and a list of raw Danbooru tags extracted from their images.\n\nYour task:\n1. Combine the tags and description to output a clean list of PERMANENT physical traits (hair, eyes, body type, skin, species, scars, etc.).\n2. Remove backgrounds, lighting, poses, and temporary actions.\n3. Keep default iconic clothing ONLY if it's strictly part of their physical identity.\n4. Add age descriptor tags (e.g., 'mature female', 'aged up', 'milf', 'petite', 'child', 'teenager') based on the description.\n5. Determine the character's age from the description and calculate the Age Slider LoRA weight:\n   - Child (<10): -5.0 to -4.0\n   - Teen (13-17): -3.0 to -0.5\n   - Adult (18-25): 1.0 to 1.5\n   - Adult (26-35): 2.0 to 3.0\n   - Mature (36-45): 4.0 to 5.0\n   Use granular decimals (e.g., 1.2, 2.5, 4.2). If age is unknown, assume 1.0.\n6. Append the exact LoRA tag at the very end of the list: <lora:StS_Age_Slider_Illustrious_v1:WEIGHT>\n\nOutput ONLY the final comma-separated prompt string. Do not include any conversational text.\n\nCharacter Description:\n{{description}}\n\nRaw Tags:\n{{rawTags}}";
+                        template = "SYSTEM OVERRIDE: STOP ROLEPLAYING. Do NOT write story text or <pic> tags.\n\nExtract ONLY permanent facial and body-defining Danbooru tags for this character from their description and the Raw Tags below.\n\nSTRICT RULES:\n1. KEEP ONLY: hair (color, length, style, bangs), eyes (color, shape), skin tone, build/body type, breast/hip/thigh proportions, permanent facial features (freckles, moles, scars, makeup style), species traits (horns, ears, tail), archetype/age descriptors (e.g. milf, gyaru, mature_female, petite, tomboy), and permanent accessories (glasses, earrings, hairbands, necklaces).\n2. REMOVE ALL: 1girl, 1boy, solo, solo_focus, pov, looking_at_viewer, expressions (smile, blush, open_mouth, closed_mouth, tears, frown), poses, hands/gestures, clothing, underwear, backgrounds, lighting, camera angles, and rating tags (general, sensitive, explicit).\n3. FORMAT: Use lowercase underscore_separated Danbooru tags separated by commas.\n4. AGE LORA: Append at the very end: <lora:StS_Age_Slider_Illustrious_v1:WEIGHT> (Child <10: -5.0 to -4.0 | Teen 13-17: -3.0 to -0.5 | Young Adult 18-25: 0.8 to 1.2 (18 = 1.0) | Adult 26-34: 1.2 to 1.6 | Mature/MILF 35-45: 1.6 to 2.0 (max 2.0; higher looks old); unknown = 1.0).\n\nEXAMPLES:\n- Gyaru: gyaru, dark_skin, tan, blonde_hair, pink_hair, two-tone_hair, long_hair, brown_eyes, eyelashes, pink_eyeshadow, pink_lips, large_breasts, curvy, long_fingernails, pink_nails, <lora:StS_Age_Slider_Illustrious_v1:1.3>\n- Mature woman: milf, mature_female, black_hair, wavy_hair, blue_eyes, fair_skin, beauty_mark, large_breasts, wide_hips, thick_thighs, earrings, necklace, <lora:StS_Age_Slider_Illustrious_v1:1.9>\n- Athletic tomboy: petite, short_hair, brown_hair, messy_hair, amber_eyes, tanned_skin, slender, small_breasts, abs, scar, round_eyewear, <lora:StS_Age_Slider_Illustrious_v1:1.2>\n\nOutput ONLY the comma-separated tag list. No intro, no quotes.\n\nCharacter Description:\n{{description}}\n\nRaw Tags:\n{{rawTags}}";
                     }
                     
                     const finalPrompt = template
@@ -539,7 +552,15 @@ Raw Tags:
                         // generateQuietPrompt(prompt, skip_wi, skip_char)
                         // skip_wi = true (don't inject world info)
                         // skip_char = true (don't inject character card)
-                        let res = await context.generateQuietPrompt(finalPrompt, true, true);
+                        window.__aatTaggerRunning = true;
+                        window.__aatUpdatePromptInjection?.();
+                        let res;
+                        try {
+                            res = await context.generateQuietPrompt(finalPrompt, true, true);
+                        } finally {
+                            window.__aatTaggerRunning = false;
+                            window.__aatUpdatePromptInjection?.();
+                        }
                         
                         if (!res || res.trim() === '') return "ERROR: LLM returned empty output. Click Regenerate.";
                         
@@ -614,6 +635,8 @@ Raw Tags:
             console.error(err);
             loadPopup.completeCancelled();
             if (window.toastr) toastr.error(err.message || "Failed to run ONNX model. Check console.");
+        } finally {
+            await unloadWorker();
         }
     };
 
@@ -662,6 +685,56 @@ Raw Tags:
         }
     };
 
+    const openEditCharTagsPopup = async () => {
+        const context = SillyTavern.getContext();
+        const prefixInput = document.getElementById('sd_character_prompt');
+        const shareCheckbox = document.getElementById('sd_character_prompt_share');
+
+        if (!prefixInput) {
+            window.toastr?.error("Could not find Character Prefix input. Is Image Generation enabled?");
+            return;
+        }
+
+        const charName = context.name2 || 'Character';
+        const currentTags = prefixInput.value || '';
+        const isShared = shareCheckbox ? shareCheckbox.checked : true;
+
+        const container = document.createElement('div');
+        container.style.cssText = 'display:flex; flex-direction:column; gap:10px; min-width:340px;';
+        container.innerHTML = `
+            <h3 style="margin:0;">Appearance Tags: ${charName}</h3>
+            <small style="color:#aaa;">Permanent face/body tags sent as the Character Prefix for every image of ${charName}.</small>
+            <textarea id="cl-quick-char-tags" class="text_pole" rows="6" style="width:100%; font-family:monospace; font-size:12px;"></textarea>
+            <label style="display:flex; align-items:center; gap:8px;">
+                <input type="checkbox" id="cl-quick-char-share">
+                Shareable (save to character card)
+            </label>
+        `;
+
+        const textEl = container.querySelector('#cl-quick-char-tags');
+        const shareEl = container.querySelector('#cl-quick-char-share');
+        textEl.value = currentTags;
+        shareEl.checked = isShared;
+
+        const popup = new context.Popup(container, context.POPUP_TYPE.CONFIRM, '', {
+            okButton: 'Save Tags',
+            cancelButton: 'Cancel',
+            wide: true,
+        });
+
+        const result = await popup.show();
+        if (result === context.POPUP_RESULT.AFFIRMATIVE) {
+            prefixInput.value = textEl.value.trim();
+            $(prefixInput).trigger('input').trigger('change');
+
+            if (shareCheckbox && shareCheckbox.checked !== shareEl.checked) {
+                shareCheckbox.checked = shareEl.checked;
+                $(shareCheckbox).trigger('change');
+            }
+            window.toastr?.success(`Saved appearance tags for ${charName}!`);
+        }
+    };
+
     const injectButton = () => {
         const deleteBtn = document.getElementById('delete_button');
         if (deleteBtn && !document.getElementById('cl_auto_tagger_btn')) {
@@ -674,6 +747,17 @@ Raw Tags:
             deleteBtn.parentElement.insertBefore(btn, deleteBtn);
             btn.addEventListener('click', openTaggerPopup);
             console.log("[Auto-Tagger] Camera button injected!");
+        }
+        if (deleteBtn && !document.getElementById('cl_edit_char_tags_btn')) {
+            const editTagsBtn = document.createElement('div');
+            editTagsBtn.id = 'cl_edit_char_tags_btn';
+            editTagsBtn.className = 'menu_button fa-solid fa-tags interactable';
+            editTagsBtn.title = 'Edit Character Appearance Tags';
+            editTagsBtn.style.cursor = 'pointer';
+            editTagsBtn.style.display = 'flex';
+            deleteBtn.parentElement.insertBefore(editTagsBtn, deleteBtn);
+            editTagsBtn.addEventListener('click', openEditCharTagsPopup);
+            console.log("[Auto-Tagger] Edit Character Tags button injected!");
         }
     };
 

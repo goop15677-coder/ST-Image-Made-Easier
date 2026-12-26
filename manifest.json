@@ -1,10 +1,12 @@
 {
-    "display_name": "Auto Appearance Tagger",
+    "display_name": "Image Made Easier (IME)",
     "loading_order": 101,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "author": "Gaurav",
-    "version": "1.0.0",
-    "description": "Automatically extracts character appearance tags using WD Tagger and LLM."
+    "version": "1.5.0",
+    "homePage": "https://github.com/goop15677-coder/ST-Image-Made-Easier",
+    "auto_update": true,
+    "description": "In-browser character appearance tagger (WD Tagger + YOLO) and single-LLM-call Auto Image Generation for SillyTavern."
 }
